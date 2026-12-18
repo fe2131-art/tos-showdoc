@@ -1,0 +1,146 @@
+# ============================================================
+# showdoc v3.9.11 (#865, wave92)
+# - Upstream image star7th/showdoc:v3.9.11 (Docker Hub, pushed
+#   2026-12-18 00:52 UTC; v3.9.10 was superseded the same day,
+#   so the package uses the latest stable tag. amd64 253,238,430 B
+#   sha256:d29494972ff0... / arm64 250,779,929 B sha256:2c2dcba82c7c...
+#   manifest sha256:d7fcb9f13c85... — coordinator re-verified
+#   2026-12-18 14:00 JST). Apache-2.0 + additional copyright
+#   notice (see upstream-LICENSE.txt, 2525 B): the copyright info
+#   and links on the program UI must be retained; changing them
+#   needs official consent. The packaged image is unmodified.
+# - Single container, one published port: the web UI (nginx 8080
+#   inside the container) at http://<NAS>:19488/. Upstream
+#   docker-compose.yml maps 4999:80 and builds from
+#   BASE_IMAGE=webdevops/php-nginx:8.3-alpine.
+# - Data: upstream mounts ./showdocdata/html:/var/www/html
+#   (app code + SQLite DB Sqlite/showdoc.db.php + uploads all live
+#   under /var/www/html). This package mounts the single appdata
+#   directory /Volume1/DockerAppData/__APP_ID__/showdocdata onto
+#   /var/www/html. The upstream legacy mount
+#   /showdoc_data:/showdoc_data_old (history-version compat) is
+#   deliberately NOT carried over — fresh install, no legacy data.
+#   The entrypoint seeds an empty /var/www/html from the image
+#   (/showdoc_data/html) by rsync on first start.
+# - Auth: the upstream default admin account is showdoc / 123456
+#   (documentation/en/AutoInstall.md; confirmed against the seed
+#   DB password hash). There is NO env var to preset a password,
+#   so the .lang / Remarks state in plain words that changing the
+#   default password at first login is mandatory, and the page
+#   must never be exposed with showdoc/123456 still in place.
+# - UI language: Chinese-centric by default (zh-cn). English is
+#   offered at install time (language choice) and can be switched
+#   afterwards (zh-cn / en-us).
+# - Security (README, upstream): self-hosted Nginx/Apache users
+#   MUST deny access to the Sqlite/ directory to prevent RCE.
+#   The packaged nginx does (location deny for server/bin,
+#   sqlite and public/uploads — same rule the upstream image
+#   ships in 05-deny-serverbin.conf).
+# - Non-root (verified by the boot check, chroot uid 1000): the
+#   webdevops /entrypoint re-escalates to root via setuid gosu,
+#   so the entrypoint below bypasses it entirely. nginx + php-fpm
+#   run as uid 1000 with configs written to /tmp; the upstream
+#   app entrypoint.sh is reused with chown neutralised (all files
+#   under /var/www/html are created by uid 1000) and supervisord
+#   replaced by a direct service starter. The PHP workers already
+#   run as uid 1000 (application) in the image's own php-fpm pool.
+#   nginx listens on 8080 inside the container (no
+#   CAP_NET_BIND_SERVICE dependency for port 80).
+# - Healthcheck: wget probe of GET /web/ (the SPA index, 200).
+#   GET / itself is a 302 (to /install/index.php before install,
+#   to /web/#/ after), so /web/ is the stable probe target.
+# - External communication (verified by source grep, wave92):
+#   opening the admin page makes the server query
+#   https://shipdesk.showdoc.cc for the latest version; pages
+#   load MathJax / PrismJS from cdn.jsdelivr.net in the browser.
+#   No telemetry / analytics sending was found in the source.
+#   No SMTP or external service is configured in this package.
+# - IN_CHINA=false is the upstream compose default (controls
+#   whether the entrypoint uses China mirrors); set explicitly
+#   so the package never pulls from a China mirror. No secrets
+#   are set in environment on purpose.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: star7th/showdoc:v3.9.11
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      - APP_TIMEZONE=Etc/UTC
+      - IN_CHINA=false
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/showdocdata:/var/www/html
+    ports:
+      - "19488:8080"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        # Non-root wrapper: bypass the webdevops /entrypoint (it
+        # re-escalates to root via setuid gosu). All services run
+        # as uid 1000; configs live under /tmp/showdoc-nr.
+        chown() { :; }
+        export -f chown
+        mkdir -p /tmp/showdoc-nr/php-fpm.d /tmp/showdoc-nr/client_body /tmp/showdoc-nr/proxy /tmp/showdoc-nr/fastcgi /tmp/showdoc-nr/uwsgi /tmp/showdoc-nr/scgi
+        cat > /tmp/showdoc-nr/nginx.conf <<'NGINX_EOF'
+        worker_processes 1;
+        pid /tmp/showdoc-nr/nginx.pid;
+        error_log /tmp/showdoc-nr/nginx-error.log warn;
+        events { worker_connections 256; }
+        http {
+            include /etc/nginx/mime.types;
+            default_type application/octet-stream;
+            access_log /tmp/showdoc-nr/nginx-access.log;
+            sendfile on;
+            client_body_temp_path /tmp/showdoc-nr/client_body;
+            proxy_temp_path /tmp/showdoc-nr/proxy;
+            fastcgi_temp_path /tmp/showdoc-nr/fastcgi;
+            uwsgi_temp_path /tmp/showdoc-nr/uwsgi;
+            scgi_temp_path /tmp/showdoc-nr/scgi;
+            server {
+                listen 8080 default_server;
+                server_name _;
+                root /var/www/html;
+                index index.php index.html;
+                client_max_body_size 5120m;
+                location ~* ^/(server/bin|sqlite|public/uploads)/ { deny all; }
+                location / { try_files $$uri $$uri/ /index.php?$$query_string; }
+                location ~* \.php$$ {
+                    fastcgi_split_path_info ^(.+\.php)(/.+)$$;
+                    fastcgi_pass 127.0.0.1:9000;
+                    include /etc/nginx/fastcgi_params;
+                    fastcgi_param SCRIPT_FILENAME $$document_root$$fastcgi_script_name;
+                    fastcgi_read_timeout 600;
+                }
+            }
+        }
+        NGINX_EOF
+        sed -e 's|^pid = .*|pid = /tmp/showdoc-nr/php-fpm.pid|' -e 's|/docker.stderr|/tmp/showdoc-nr/php-fpm.log|g' -e 's|/usr/local/etc/php-fpm.d|/tmp/showdoc-nr/php-fpm.d|g' /usr/local/etc/php-fpm.conf > /tmp/showdoc-nr/php-fpm.conf
+        sed -e 's|/docker.stdout|/tmp/showdoc-nr/php-fpm-access.log|g' -e 's|/docker.stderr|/tmp/showdoc-nr/php-fpm-error.log|g' /usr/local/etc/php-fpm.d/application.conf > /tmp/showdoc-nr/php-fpm.d/application.conf
+        cat > /tmp/showdoc-nr/start-services.sh <<'SVC_EOF'
+        #!/bin/bash
+        /usr/sbin/nginx -t -c /tmp/showdoc-nr/nginx.conf -g 'error_log /tmp/showdoc-nr/nginx-error.log warn;' || exit 1
+        /usr/local/bin/php-fpm --nodaemonize -y /tmp/showdoc-nr/php-fpm.conf &
+        /usr/sbin/nginx -c /tmp/showdoc-nr/nginx.conf -g 'daemon off; error_log /tmp/showdoc-nr/nginx-error.log warn;' &
+        wait
+        SVC_EOF
+        chmod +x /tmp/showdoc-nr/start-services.sh
+        cp /showdoc_data/html/entrypoint.sh /tmp/showdoc-nr/entrypoint.sh
+        sed -i -e 's/rsync -a /rsync -a --no-o --no-g /g' -e 's|supervisord -c /opt/docker/etc/supervisor.conf &|/tmp/showdoc-nr/start-services.sh \&|' /tmp/showdoc-nr/entrypoint.sh
+        exec bash /tmp/showdoc-nr/entrypoint.sh
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/web/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19488
+    protocol: http
